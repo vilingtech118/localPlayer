@@ -144,3 +144,29 @@ main, #view-details { display: flex; flex-direction: column; gap: 16px; }
 .log li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; font-size: 12px; }
 .log li span:first-child { color: var(--faint); }
 .log li span:last-child { color: var(--text-2); }
+
+/* Bouton Écouter (son seul) */
+.listen-btn { width: auto; padding: 0 12px; gap: 6px; font-size: 14px; font-weight: 600; }
+.stage.is-listen video { visibility: hidden; }
+.stage audio { display: none; }
+
+/* Logo : appui long pour quitter le mode enfant */
+.logo { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: manipulation; transition: transform .2s; }
+.logo.is-holding { transform: scale(.88); transition: transform 3s linear; }
+
+/* Mode enfant */
+.kids .parent-only, .kids .row-del, .kids #b-full { display: none !important; }
+.kids .top { justify-content: flex-start; }
+.kids .empty { pointer-events: none; }
+.kids .play-btn { width: 88px; height: 88px; border-radius: 44px; }
+.kids .play-btn svg { width: 38px; height: 38px; }
+.kids .icon-btn { width: 56px; height: 56px; }
+.kids .icon-btn svg { width: 26px; height: 26px; }
+.kids .listen-btn { width: auto; padding: 0 16px; font-size: 16px; }
+.kids .listen-btn svg { width: 22px; height: 22px; }
+.kids .secondary { justify-content: center; }
+.kids .toggles { margin: 0 auto; gap: 10px; }
+.kids .row-main { min-height: 76px; padding: 10px 14px; }
+.kids .row-name { font-size: 17px; font-weight: 600; }
+.kids .row-num { font-size: 15px; }
+.kids .bar { width: 72px; height: 6px; border-radius: 3px; }
