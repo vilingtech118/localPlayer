@@ -1,6 +1,6 @@
 'use strict';
 // Change VERSION à chaque mise à jour de l'app pour que l'iPhone récupère les nouveaux fichiers.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const SHELL = 'lecteur-shell-' + VERSION;
 const FONTS = 'lecteur-fonts';
 const ASSETS = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest',

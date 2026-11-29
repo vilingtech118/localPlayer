@@ -61,7 +61,11 @@ const state = {
   fps: 0, dropped: 0, totalFrames: 0,
   log: [],
   view: 'play',
+  listen: false,      // vidéo : son seul (continue écran verrouillé)
+  kids: false,        // mode enfant
 };
+let handoff = false;  // passage automatique au son seul pendant le verrouillage
+let pendingPos = null;
 let lastT = null;
 let lastSeekAt = 0;
 let lastFrames = null;
@@ -70,7 +74,14 @@ let switching = false;
 let dirty = false;
 
 const $ = (id) => document.getElementById(id);
-const media = $('media');
+const videoEl = $('video');
+const audioEl = $('audio');
+let media = videoEl;  // élément actif : <video> pour l'image, <audio> pour le son seul
+
+/* Les événements des deux éléments passent ici ; seul l'élément actif compte. */
+function onMedia(evt, fn) {
+  [videoEl, audioEl].forEach((el) => el.addEventListener(evt, (e) => { if (e.target === media) fn(e); }));
+}
 
 /* ---------- Formatage ---------- */
 function fmt(sec) {
@@ -117,7 +128,7 @@ function save(it) {
   idb.put('items', it).catch((e) => log('Erreur d’enregistrement : ' + e.message));
 }
 function saveSettings() {
-  idb.put('kv', { rate: state.rate, loop: state.loop, muted: state.muted, curId: state.curId }, 'settings').catch(() => {});
+  idb.put('kv', { rate: state.rate, loop: state.loop, muted: state.muted, curId: state.curId, listen: state.listen, kids: state.kids }, 'settings').catch(() => {});
 }
 
 /* ---------- Import ---------- */
@@ -182,17 +193,73 @@ function load(id, autoplay) {
   state.dur = it.dur || 0; state.vw = 0; state.vh = 0;
   state.fps = 0; state.dropped = 0; state.totalFrames = 0;
   lastT = null; lastFrames = null;
-  media.src = url;
-  media.loop = state.loop;
-  media.muted = state.muted;
-  media.load();
-  if (autoplay) media.play().catch(() => {}); // appelé dans le geste : iOS l’autorise
+  if (it.kind === 'audio' || !state.listen) handoff = false;
+  attach(pickEl(it), url, autoplay, null);
   saveSettings();
   setMediaSession(it);
   renderAll();
 }
 
+function pickEl(it) {
+  return (it.kind === 'audio' || state.listen || handoff) ? audioEl : videoEl;
+}
+
+/* Branche le fichier sur un élément ; l'autre est vidé (jamais deux sons). */
+function attach(el, url, autoplay, pos) {
+  const old = media;
+  switching = true;
+  media = el;
+  if (old !== el) { old.pause(); old.removeAttribute('src'); old.load(); }
+  pendingPos = pos;
+  el.src = url;
+  el.loop = state.loop;
+  el.muted = state.muted;
+  el.load();
+  if (autoplay) el.play().catch(() => {}); // appelé dans le geste : iOS l’autorise
+}
+
+/* Vidéo en cours : bascule image <-> son seul en gardant la position. */
+function switchOutput() {
+  const it = cur();
+  if (!it || it.kind !== 'video') return;
+  const target = pickEl(it);
+  if (target === media) { renderAll(); return; }
+  const pos = media.currentTime || 0;
+  const wasPlaying = !media.paused;
+  attach(target, state.urls.get(it.id), wasPlaying, pos);
+  renderAll();
+}
+
+function toggleListen() {
+  state.listen = !state.listen;
+  handoff = false;
+  log(state.listen ? 'Écoute : son seul (continue écran verrouillé)' : 'Écoute : vidéo');
+  saveSettings();
+  switchOutput();
+}
+
+/* iOS n'autorise play() hors geste que sur un élément déjà lancé par un toucher.
+ * Au premier toucher sur une vidéo, on lance l'<audio> en muet un instant pour
+ * que le passage automatique au son seul (écran verrouillé) soit permis. */
+let audioPrimed = false;
+function primeAudio() {
+  const it = cur();
+  if (audioPrimed || media !== videoEl || !it) return;
+  audioPrimed = true;
+  audioEl.muted = true;
+  audioEl.src = state.urls.get(it.id);
+  audioEl.play().then(() => {
+    if (media !== audioEl) { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); }
+    audioEl.muted = state.muted;
+  }).catch(() => { audioPrimed = false; audioEl.muted = state.muted; });
+}
+
+function stopAll() {
+  [videoEl, audioEl].forEach((el) => { el.pause(); el.removeAttribute('src'); el.load(); });
+}
+
 function select(id) {
+  primeAudio();
   if (id === state.curId) {
     if (media.paused) media.play().catch(() => {});
     return;
@@ -202,6 +269,7 @@ function select(id) {
 
 function toggle() {
   if (!cur()) return;
+  primeAudio();
   if (media.paused) media.play().catch((e) => log('Lecture impossible : ' + e.message));
   else media.pause();
 }
@@ -235,8 +303,8 @@ function toggleMute() {
   saveSettings(); renderToggles();
 }
 function fullscreen() {
-  if (media.webkitEnterFullscreen) media.webkitEnterFullscreen();
-  else if (media.requestFullscreen) media.requestFullscreen().catch(() => {});
+  if (videoEl.webkitEnterFullscreen) videoEl.webkitEnterFullscreen();
+  else if (videoEl.requestFullscreen) videoEl.requestFullscreen().catch(() => {});
 }
 
 /* Enregistre la progression du fichier courant (position, temps lu…). */
@@ -248,17 +316,36 @@ function flush() {
   save(it);
 }
 setInterval(flush, 5000);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+document.addEventListener('visibilitychange', () => {
+  const it = cur();
+  if (document.visibilityState === 'hidden') {
+    flush();
+    // iOS coupe les <video> en arrière-plan : on passe au son seul.
+    if (it && it.kind === 'video' && media === videoEl && !videoEl.paused) {
+      handoff = true;
+      log('Écran verrouillé : passage au son seul');
+      switchOutput();
+    }
+  } else if (handoff) {
+    handoff = false;
+    if (it && it.kind === 'video' && !state.listen) { log('Retour à la vidéo'); switchOutput(); }
+  }
+});
 window.addEventListener('pagehide', flush);
 
 /* ---------- Événements du média ---------- */
-media.addEventListener('loadedmetadata', () => {
+onMedia('loadedmetadata', () => {
   const it = cur(); if (!it) return;
   switching = false;
   media.playbackRate = state.rate; media.defaultPlaybackRate = state.rate;
-  state.dur = media.duration; state.vw = media.videoWidth; state.vh = media.videoHeight;
+  state.dur = media.duration;
+  if (media === videoEl) { state.vw = videoEl.videoWidth; state.vh = videoEl.videoHeight; }
   if (isFinite(media.duration) && it.dur !== media.duration) { it.dur = media.duration; save(it); }
-  if (it.pos > 2 && it.dur && it.pos < it.dur * 0.97) {
+  if (pendingPos != null) {
+    ignoreSeek = pendingPos > 0;
+    if (pendingPos > 0) media.currentTime = pendingPos;
+    pendingPos = null;
+  } else if (it.pos > 2 && it.dur && it.pos < it.dur * 0.97) {
     ignoreSeek = true;
     media.currentTime = it.pos;
     log('Reprise à ' + fmt(it.pos) + ' : ' + it.name);
@@ -268,7 +355,7 @@ media.addEventListener('loadedmetadata', () => {
   lastT = media.currentTime;
   renderAll();
 });
-media.addEventListener('timeupdate', () => {
+onMedia('timeupdate', () => {
   const it = cur(); if (!it) return;
   const t = media.currentTime;
   if (lastT != null && !media.paused && !media.seeking) {
@@ -283,12 +370,12 @@ media.addEventListener('timeupdate', () => {
   renderTime();
   updatePositionState();
 });
-media.addEventListener('play', () => {
+onMedia('play', () => {
   state.playing = true; lastT = media.currentTime;
   log('Lecture à ' + fmt(media.currentTime));
   renderPlayState();
 });
-media.addEventListener('pause', () => {
+onMedia('pause', () => {
   state.playing = false;
   renderPlayState();
   const it = cur();
@@ -297,7 +384,7 @@ media.addEventListener('pause', () => {
   log('Pause à ' + fmt(media.currentTime));
   renderDetails();
 });
-media.addEventListener('seeked', () => {
+onMedia('seeked', () => {
   const it = cur(); if (!it) return;
   lastT = media.currentTime;
   if (ignoreSeek) { ignoreSeek = false; renderTime(); return; }
@@ -306,7 +393,7 @@ media.addEventListener('seeked', () => {
   lastSeekAt = now;
   renderTime(); renderDetails();
 });
-media.addEventListener('ended', () => {
+onMedia('ended', () => {
   const it = cur(); if (!it) return;
   it.completes++; it.pos = 0; dirty = true; flush();
   log('Terminé : ' + it.name);
@@ -315,9 +402,9 @@ media.addEventListener('ended', () => {
   if (i < state.items.length - 1) load(state.items[i + 1].id, true);
   else renderAll();
 });
-media.addEventListener('ratechange', () => { state.rate = media.playbackRate; renderSpeeds(); });
-media.addEventListener('volumechange', () => { state.muted = media.muted; renderToggles(); });
-media.addEventListener('error', () => {
+onMedia('ratechange', () => { state.rate = media.playbackRate; renderSpeeds(); });
+onMedia('volumechange', () => { state.muted = media.muted; renderToggles(); });
+onMedia('error', () => {
   switching = false;
   const it = cur();
   if (it && media.getAttribute('src')) log('Format non pris en charge sur cet iPhone : ' + it.name);
@@ -326,8 +413,8 @@ media.addEventListener('error', () => {
 /* Images / s mesurées (vidéo uniquement). */
 setInterval(() => {
   const it = cur();
-  if (!it || it.kind !== 'video' || !media.getVideoPlaybackQuality) return;
-  const q = media.getVideoPlaybackQuality();
+  if (!it || it.kind !== 'video' || media !== videoEl || !videoEl.getVideoPlaybackQuality) return;
+  const q = videoEl.getVideoPlaybackQuality();
   const frames = q.totalVideoFrames;
   state.fps = (lastFrames != null && !media.paused) ? Math.max(0, frames - lastFrames) : (media.paused ? 0 : state.fps);
   lastFrames = frames;
@@ -372,14 +459,21 @@ function renderAll() {
 function renderStage() {
   const it = cur();
   const stage = $('stage');
+  const isVideo = !!it && it.kind === 'video';
+  const listenView = isVideo && media === audioEl;
   stage.classList.toggle('is-audio', !!it && it.kind === 'audio');
-  $('audio-art').hidden = !(it && it.kind === 'audio');
+  stage.classList.toggle('is-listen', listenView);
+  $('audio-art').hidden = !(it && (it.kind === 'audio' || listenView));
   $('empty').hidden = !!it;
+  $('empty-title').textContent = state.kids ? 'Demande à un parent d’ajouter des vidéos' : 'Touchez pour ajouter des fichiers';
   if (it) {
     $('audio-name').textContent = it.name;
-    $('audio-type').textContent = 'Piste audio' + (it.type ? ' · ' + it.type.split('/')[1] : '');
+    $('audio-type').textContent = listenView ? 'Son seul · continue écran verrouillé' : 'Piste audio' + (it.type ? ' · ' + it.type.split('/')[1] : '');
   }
-  $('b-full').hidden = !(it && it.kind === 'video');
+  $('b-full').hidden = !(isVideo && media === videoEl);
+  $('b-listen').hidden = !isVideo;
+  $('b-listen').setAttribute('aria-pressed', String(state.listen));
+  $('b-listen').setAttribute('aria-label', state.listen ? 'Revenir à la vidéo' : 'Écouter le son seul, même écran verrouillé');
   const off = !it;
   $('seek').disabled = off;
   ['b-play', 'b-back', 'b-fwd'].forEach((id) => { $(id).disabled = off; });
@@ -567,7 +661,7 @@ async function removeItem(id) {
   if (!confirm('Supprimer « ' + it.name + ' » du lecteur ?\nLe fichier d’origine n’est pas touché.')) return;
   const wasCur = id === state.curId;
   const i = idxOf(id);
-  if (wasCur) { switching = true; media.pause(); media.removeAttribute('src'); media.load(); state.curId = null; state.playing = false; }
+  if (wasCur) { switching = true; stopAll(); state.curId = null; state.playing = false; }
   try { await idb.del('blobs', id); await idb.del('items', id); } catch (e) { log('Erreur : ' + e.message); }
   const url = state.urls.get(id); if (url) URL.revokeObjectURL(url);
   state.urls.delete(id);
@@ -582,7 +676,7 @@ async function removeItem(id) {
 async function clearAll() {
   if (!state.items.length) return;
   if (!confirm('Supprimer tous les fichiers du lecteur ?\nLes fichiers d’origine ne sont pas touchés.')) return;
-  switching = true; media.pause(); media.removeAttribute('src'); media.load();
+  switching = true; stopAll();
   state.urls.forEach((u) => URL.revokeObjectURL(u));
   state.urls.clear(); state.items = []; state.curId = null; state.playing = false; state.dur = 0;
   try { await idb.clear(); } catch (e) { log('Erreur : ' + e.message); }
@@ -602,6 +696,43 @@ function setView(v) {
   try { localStorage.setItem('lecteur-view', v); } catch (e) { /* ignoré */ }
 }
 
+/* ---------- Mode enfant ---------- */
+function applyKids() {
+  $('app').classList.toggle('kids', state.kids);
+  if (state.kids && state.view !== 'play') setView('play');
+  renderStage();
+}
+function enableKids() {
+  if (!confirm('Activer le mode enfant ?\n\nPour en sortir : appui long de 3 secondes sur le logo en haut à gauche.')) return;
+  state.kids = true;
+  saveSettings(); applyKids();
+  log('Mode enfant activé');
+}
+function askParent() {
+  const a = 6 + Math.floor(Math.random() * 4), b = 6 + Math.floor(Math.random() * 4);
+  const r = prompt('Quitter le mode enfant\nCombien font ' + a + ' × ' + b + ' ?');
+  if (r === null) return;
+  if (parseInt(r, 10) === a * b) {
+    state.kids = false;
+    saveSettings(); applyKids();
+    log('Mode enfant désactivé');
+  } else {
+    alert('Réponse incorrecte.');
+  }
+}
+(function longPressLogo() {
+  const logo = $('logo');
+  let timer = null;
+  const cancel = () => { clearTimeout(timer); timer = null; logo.classList.remove('is-holding'); };
+  logo.addEventListener('pointerdown', () => {
+    if (!state.kids) return;
+    logo.classList.add('is-holding');
+    timer = setTimeout(() => { cancel(); askParent(); }, 3000);
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((e) => logo.addEventListener(e, cancel));
+  logo.addEventListener('contextmenu', (e) => e.preventDefault());
+})();
+
 /* ---------- Branchements ---------- */
 $('file-input').addEventListener('change', (e) => { const files = e.target.files; addFiles(files).finally(() => { e.target.value = ''; }); });
 $('b-play').addEventListener('click', toggle);
@@ -615,7 +746,9 @@ $('b-full').addEventListener('click', fullscreen);
 $('b-clear').addEventListener('click', clearAll);
 $('tab-play').addEventListener('click', () => setView('play'));
 $('tab-details').addEventListener('click', () => setView('details'));
-media.addEventListener('click', toggle);
+videoEl.addEventListener('click', toggle);
+$('b-listen').addEventListener('click', toggleListen);
+$('b-kids-on').addEventListener('click', enableKids);
 
 const seek = $('seek');
 seek.addEventListener('input', () => { seeking = true; $('t-cur').textContent = fmt(parseFloat(seek.value)); });
@@ -643,12 +776,18 @@ document.addEventListener('keydown', (e) => {
 
 /* ---------- Démarrage ---------- */
 (async function init() {
-  try { const v = localStorage.getItem('lecteur-view'); if (v === 'details') setView('details'); } catch (e) { /* ignoré */ }
+  // Safari 17+ : session audio « lecture » = le son continue écran verrouillé
+  // et ignore le bouton silencieux.
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* ignoré */ }
   try {
     const settings = (await idb.get('kv', 'settings')) || {};
     state.rate = SPEEDS.includes(settings.rate) ? settings.rate : 1;
     state.loop = !!settings.loop;
     state.muted = !!settings.muted;
+    state.listen = !!settings.listen;
+    state.kids = !!settings.kids;
+    applyKids();
+    try { if (!state.kids && localStorage.getItem('lecteur-view') === 'details') setView('details'); } catch (e) { /* ignoré */ }
     const items = (await idb.all('items')) || [];
     items.sort((a, b) => a.order - b.order);
     for (const it of items) {
